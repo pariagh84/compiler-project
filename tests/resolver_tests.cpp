@@ -1,0 +1,229 @@
+#include "resolver.hpp"
+#include "lexer.hpp"
+#include "parser.hpp"
+#include <algorithm>
+#include <iostream>
+#include <stdexcept>
+
+using namespace semantics;
+namespace {
+int checks = 0;
+void check(bool value, const std::string& label) {
+    ++checks;
+    if (!value) throw std::runtime_error(label);
+}
+struct Fixture {
+    std::string source;
+    std::vector<Token> tokens;
+    NodePtr tree;
+    std::vector<Diagnostic> parse_errors;
+    std::unordered_map<const Node*, SourceRange> ranges;
+    std::unique_ptr<Resolver> result;
+    explicit Fixture(std::string text, bool invalid = false) : source(std::move(text)) {
+        Lexer lexer(source, "test.bminor"); tokens = lexer.scan();
+        Parser parser(tokens); tree = parser.parse(); parse_errors = parser.errors();
+        if (!invalid) check(lexer.errors().empty() && parse_errors.empty(), "fixture parses");
+        analyze();
+    }
+    void analyze() {
+        ranges = rangesFromTokens(*tree, tokens);
+        result = std::make_unique<Resolver>(*tree, [this](const Node& n) -> std::optional<SourceRange> {
+            auto it = ranges.find(&n); return it == ranges.end() ? std::nullopt : std::optional<SourceRange>(it->second);
+        });
+    }
+    std::vector<const Symbol*> named(const std::string& name) const {
+        std::vector<const Symbol*> found;
+        for (const auto& s : result->symbols()) if (s.name == name) found.push_back(&s);
+        return found;
+    }
+    int messages(const std::string& prefix) const {
+        int count = 0;
+        for (const auto& d : result->diagnostics()) if (d.message.find(prefix) == 0) ++count;
+        return count;
+    }
+    Location at(const std::string& marker, std::size_t extra = 0) const {
+        auto offset = source.find(marker); check(offset != std::string::npos, "marker exists");
+        offset += extra;
+        Location loc{"test.bminor", offset, 1, 1};
+        for (std::size_t i = 0; i < offset; ++i) {
+            if (source[i] == '\n') { ++loc.line; loc.column = 1; } else ++loc.column;
+        }
+        return loc;
+    }
+    std::vector<std::string> visible(const Location& loc) const {
+        std::vector<std::string> names;
+        for (auto id : result->visibleSymbols(loc)) names.push_back(result->symbol(id).name);
+        return names;
+    }
+};
+std::string body(const std::string& text) { return "main: function integer(p: boolean) = { " + text + " }"; }
+void scopesAndBindings() {
+    Fixture f("g: integer; main: function integer(p: integer) = { x: integer = p; { x: integer = 2; print x, g; } print x; return p; }");
+    check(f.messages("Undefined") == 0, "globals and parameters resolve");
+    check(f.messages("Shadowing") == 1, "one shadow warning");
+    auto xs = f.named("x"); check(xs.size() == 2 && xs[0]->id != xs[1]->id, "stable distinct identity");
+    check(xs[0]->references.size() == 1 && xs[1]->references.size() == 1, "shadow references separate");
+    for (auto x : xs) for (const auto& ref : x->references) {
+        check(f.result->symbolFor(*ref.node) == x, "reference binding returns correct symbol");
+        check(ref.location.file == "test.bminor" && ref.length == 1, "reference location and length");
+    }
+    auto param = f.named("p").front();
+    check(param->kind == SymbolKind::Parameter && param->is_initialized, "parameter initialized");
+    check(f.result->scopeAt(param->definition_loc) == param->scope, "parameter header belongs to function scope");
+    check(f.result->scopeFor(*param->references[0].node) == param->scope, "identifier node has scope");
+    check(param->references.size() == 2 && param->scope == xs[0]->scope, "parameter and outer body share scope");
+    check(f.result->scopes().at(xs[1]->scope).parent == xs[0]->scope, "nested scope parent");
+    Fixture duplicate("main: function integer(p: integer) = { p: integer; return p; }");
+    check(duplicate.messages("Illegal duplicate") == 1 && duplicate.messages("Shadowing") == 0, "parameter redeclaration is duplicate");
+    Fixture outside(body("{ local: integer = 1; } print local, missing; return 0;"));
+    check(outside.messages("Undefined") == 2, "out of scope and independent unresolved names");
+    Fixture ordering("g: integer; main: function integer() = { print g; g: integer = 1; print g; print future; future: integer = 2; }");
+    check(ordering.messages("Undefined") == 1, "local declaration order respected");
+    check(ordering.named("g")[0]->references.size() == 1 && ordering.named("g")[1]->references.size() == 1, "before shadow uses outer");
+}
+void functionsAndOrder() {
+    Fixture f("f: function integer(x: integer); main: function integer() = { return f(1); } f: function integer(x: integer) = { return f(x); }");
+    auto fn = f.named("f");
+    check(fn.size() == 1 && fn[0]->declarations.size() == 2, "prototype and definition share identity");
+    check(fn[0]->references.size() == 2 && f.messages("Undefined") == 0, "prototype forward call and recursion");
+    check(fn[0]->signatures.size() == 2 && fn[0]->signatures[0].signature.parameters.size() == 1, "all signatures retained");
+    check(fn[0]->signatures[0].signature.result.syntax->token.lexeme == "integer", "return type syntax available");
+    Fixture noPrototype("main: function integer() = { return later(); } later: function integer() = { return 1; }");
+    check(noPrototype.messages("Undefined") == 1, "collection is not forward visibility");
+    Fixture forwardGlobal("main: function integer() = { return g; } g: integer = 1;");
+    check(forwardGlobal.messages("Undefined") == 1, "later global not visible");
+    Fixture duplicates("f: function integer(); f: function boolean(); f: function integer() = { return 1; } f: function integer() = { return 2; }");
+    check(duplicates.messages("Illegal duplicate") == 1, "second definition rejected, signatures delegated");
+    check(duplicates.named("f")[0]->signatures.size() == 3, "mismatching prototype retained for checker");
+    Fixture collision("x: integer; x: function integer();");
+    check(collision.messages("Illegal duplicate") == 1, "variable/function collision");
+}
+void initialization() {
+    Fixture write(body("x: integer; x = 1; return 0;"));
+    auto x = write.named("x").front();
+    check(!x->is_used && x->is_initialized, "write initializes without read");
+    check(x->references.size() == 1 && x->references[0].access == Access::Write, "write reference recorded");
+    check(write.messages("Unused variable") == 1, "write-only variable unused");
+    Fixture read(body("x: integer; print x; x = 1; print x; return 0;"));
+    check(read.messages("Use before") == 1 && read.messages("Unused") == 0, "only early read warns");
+    Fixture self(body("x: integer = x; y: integer; y = y + 1; return 0;"));
+    check(self.messages("Use before") == 2, "self initializer and RHS before LHS");
+    auto y = self.named("y").front();
+    check(y->references.size() == 2 && y->references[0].access == Access::Read && y->references[1].access == Access::Write, "RHS evaluated first");
+    Fixture increment(body("x: integer; x++; return 0;"));
+    check(increment.messages("Use before") == 1 && increment.named("x")[0]->references[0].access == Access::ReadWrite, "increment reads and writes");
+    Fixture both(body("x: integer; if(p) x = 1; else x = 2; print x;"));
+    check(both.messages("Use before") == 0 && both.named("x")[0]->is_initialized, "intersection both branches");
+    Fixture one(body("x: integer; if(p) x = 1; print x;"));
+    check(one.messages("Use before") == 1 && !one.named("x")[0]->is_initialized, "one branch not definite");
+    Fixture returns(body("x: integer; if(p) return 0; else x = 1; print x;"));
+    check(returns.messages("Use before") == 0, "returned path excluded from merge");
+    Fixture unreachable(body("x: integer; return 0; print x;"));
+    check(unreachable.messages("Use before") == 0, "no initialization warning on unreachable read");
+    Fixture loop(body("x: integer; for(;p;) x = 1; print x;"));
+    check(loop.messages("Use before") == 1, "zero-iteration loop");
+    Fixture initLoop(body("x: integer; for(x = 1;p;) {} print x;"));
+    check(initLoop.messages("Use before") == 0, "loop initializer always executes");
+    Fixture shortCircuit(body("x: boolean; p && (x = true); print x;"));
+    check(shortCircuit.messages("Use before") == 1, "short-circuit RHS not definite");
+    Fixture arrays("g: integer; main: function integer() = { a: array [3] integer; i: integer; a[i] = g; print a[0]; return 0; }");
+    check(arrays.messages("Use before") == 1, "zero-initialized array and global, uninitialized index");
+    check(arrays.named("a")[0]->references.size() == 2, "array read and write references");
+    Fixture args("f: function integer(v: integer); main: function integer() = { x: integer; return f(x); }");
+    check(args.messages("Use before") == 1, "argument read");
+    Fixture undefined(body("x: integer; x = missing; print x;"));
+    check(undefined.messages("Undefined") == 1 && undefined.messages("Use before") == 1, "unresolved RHS does not initialize target");
+}
+void visibilityAndMetadata() {
+    Fixture f("g: integer; f: function integer(p: integer) = { print g; x: integer = 0; { g: integer = 1; print g; } print x; return p; }");
+    auto before = f.visible(f.at("print g"));
+    check(before == std::vector<std::string>({"f", "g", "p"}), "visible names sorted and future local excluded");
+    auto inside = f.at("print g; }");
+    auto ids = f.result->visibleSymbols(inside);
+    check(ids.size() == 4, "visible inner scope");
+    auto gs = f.named("g");
+    check(std::find(ids.begin(), ids.end(), gs[1]->id) != ids.end() && std::find(ids.begin(), ids.end(), gs[0]->id) == ids.end(), "shadow suppresses outer suggestion");
+    auto after = f.result->visibleSymbols(f.at("print x"));
+    check(std::find(after.begin(), after.end(), gs[0]->id) != after.end() && std::find(after.begin(), after.end(), gs[1]->id) == after.end(), "inner symbol disappears");
+    Location other = inside; other.file = "other.bminor";
+    check(!f.result->scopeAt(other), "file is part of position");
+    check(f.result->scopeAt(f.tokens.back().location) == ScopeId(0), "EOF in global scope");
+    Fixture diagnostic(body("print absent; x: integer; { x: integer; }"));
+    for (const auto& d : diagnostic.result->diagnostics()) {
+        check(d.location.file == "test.bminor" && d.length.has_value() && *d.length > 0, "real diagnostic span");
+        if (d.message.find("Undefined") == 0) check(d.severity == Severity::Error, "undefined severity");
+        if (d.message.find("Shadowing") == 0) check(d.severity == Severity::Warning, "shadow severity");
+        if (d.message.find("Unused") == 0) check(d.severity == Severity::Info, "unused severity");
+    }
+    Resolver withoutRanges(*f.tree);
+    check(!withoutRanges.scopeAt(inside), "missing range is unknown, not invented");
+    auto id = withoutRanges.symbolFor(*gs[1]->declarations[0]);
+    check(id && !withoutRanges.visibleSymbols(id->scope, inside).empty(), "explicit scope API works without ranges");
+}
+void boundaryCases() {
+    Fixture triple(body("x: integer = 1; { y: integer = x; { z: integer = y; print x, y, z; } print y; } return x;"));
+    check(triple.messages("Undefined") == 0 && triple.result->scopes().size() == 4, "three lexical levels");
+    Fixture returning(body("x: integer; if(p) return 1; else return 2; print x;"));
+    check(returning.messages("Use before") == 0, "both branches return");
+    Fixture update(body("x: integer; for(;p;x = 1) {} print x;"));
+    check(update.messages("Use before") == 1, "loop update not guaranteed");
+    Fixture condition(body("x: boolean; if(x = p) {} print x;"));
+    check(condition.messages("Use before") == 0, "condition assignment executes before branches");
+    Fixture self(body("x: integer = 1; { x: integer = x; }"));
+    check(self.messages("Use before") == 1 && self.named("x")[1]->references.size() == 1, "self initializer binds inner variable");
+    Fixture external("f: function integer(a: integer); main: function integer() = { f(1); print a; return 0; }");
+    check(external.messages("Undefined") == 1, "prototype parameters do not leak");
+    check(external.visible(external.at("f(1)")) == std::vector<std::string>({"f", "main"}), "prototype visibility at call");
+    Fixture later("main: function integer() = { return 0; } later: function integer();");
+    check(later.visible(later.at("return")) == std::vector<std::string>({"main"}), "later prototype not proposed");
+    Fixture writes(body("a: array [2] integer; a[0] = 1; return 0;"));
+    check(!writes.named("a")[0]->is_used, "array write is not a read");
+    Fixture sideEffects(body("x: integer; { x = 1; } print x;"));
+    check(sideEffects.messages("Use before") == 0, "inner block writes outer state");
+    Fixture unchanged(body("x: integer = 1; if(p) print x; print x;"));
+    check(unchanged.messages("Use before") == 0, "existing initialization survives merge");
+    auto crlf = positionInSource("a\r\nb\rc\n", "f", 2, 1);
+    check(crlf && crlf->offset == 3, "CRLF position conversion");
+    auto last = positionInSource("a\r\nb\rc\n", "f", 4, 1);
+    check(last && last->offset == 7, "CR and LF position conversion and EOF");
+    check(!positionInSource("abc", "f", 2, 1) && !positionInSource("abc", "f", 1, 5), "invalid coordinates rejected");
+    check(!positionInSource("abc", "f", 0, 1), "zero line rejected");
+    Fixture unknown(body("print absent;"));
+    auto& identifier = *unknown.tree->children[0]->children[1]->children[0]->children[0];
+    identifier.token.location.file.clear();
+    unknown.analyze();
+    const auto& d = unknown.result->diagnostics().front();
+    check(!d.has_location && !d.length, "unknown source metadata explicitly absent");
+    check(unknown.result->symbolFor(identifier) == nullptr, "unresolved identifier has no false binding");
+}
+void errorsAndStability() {
+    Fixture recovered(body("x: integer = ; y: integer = 2; print y; return 0;"), true);
+    check(!recovered.parse_errors.empty() && recovered.named("y").size() == 1, "pipeline continues after parser Error node");
+    Fixture missing("main: function integer() = { x: integer = 1; pri", true);
+    check(!missing.parse_errors.empty() && missing.named("x").empty(), "document current parser loss, do not claim recovery");
+    // Explicit partial-AST fixture, distinct from the preceding pipeline test.
+    Fixture partial(body("x: integer; print x;"));
+    auto& block = *partial.tree->children[0]->children[1];
+    block.children.insert(block.children.begin() + 1,
+        std::make_unique<Node>("Error", block.children[0]->token));
+    partial.analyze();
+    check(partial.named("x").size() == 1 && partial.messages("Use before") == 0, "partial AST keeps symbols, avoids uncertain warning");
+    Fixture duplicate(body("x: integer; x: integer; print missing, missing2;"));
+    check(duplicate.messages("Illegal duplicate") == 1 && duplicate.messages("Undefined") == 2, "independent diagnostics");
+    std::string source = "first: integer; ";
+    for (int i = 0; i < 1500; ++i) source += "v" + std::to_string(i) + ": integer; ";
+    source += "main: function integer() = { return first; }";
+    Fixture many(source);
+    auto first = many.named("first")[0];
+    check(first->id == 0 && first->references.size() == 1 && many.result->symbolFor(*first->references[0].node) == first, "bindings survive container growth");
+    Resolver repeat(*many.tree);
+    check(repeat.symbolFor(*first->references[0].node)->id == first->id, "deterministic IDs for same AST");
+}
+}
+int main() {
+    try {
+        scopesAndBindings(); functionsAndOrder(); initialization(); visibilityAndMetadata(); boundaryCases(); errorsAndStability();
+        std::cout << checks << " resolver checks passed\n";
+        return 0;
+    } catch (const std::exception& e) { std::cerr << "FAIL: " << e.what() << '\n'; return 1; }
+}
