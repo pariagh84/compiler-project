@@ -25,3 +25,7 @@ add_test(NAME bminor_tests COMMAND bminor_tests)
 add_test(NAME valid_sample COMMAND bminor --check ${CMAKE_CURRENT_SOURCE_DIR}/samples/valid.bminor)
 add_test(NAME invalid_sample COMMAND bminor --check ${CMAKE_CURRENT_SOURCE_DIR}/samples/invalid.bminor)
 set_tests_properties(invalid_sample PROPERTIES WILL_FAIL TRUE)
+
+add_executable(resolver_tests tests/resolver_tests.cpp)
+target_link_libraries(resolver_tests PRIVATE bminor_core)
+add_test(NAME resolver_tests COMMAND resolver_tests)
