@@ -69,6 +69,11 @@ void functions() {
     Analysis a("/** Compute\n * a value.\n */\ncalc: function integer(n: integer);\n"
                "calc: function integer(n: integer) = { if(n == 0) return 1; return calc(n-1); }\n"
                "main: function integer() = { return calc(3); }\n","s.bminor");
+    reject([&]{ planRename(a, at(a, "main:"), "start"); }, "preserve entry point");
+    Analysis library("helper: function void() = { value: integer = 1; print value; }", "lib.bminor");
+    reject([&]{ planRename(library, at(library, "helper:"), "main"); }, "avoid new entry point");
+    check(planRename(library, at(library, "value:"), "main").result().find("print main;") !=
+          std::string::npos, "ordinary local name is not an entry point");
     auto pos = at(a,"calc(3)",3);
     check(definitionAt(a,pos).value().line == 5, "prefer body");
     check(referencesAt(a,pos).value().size() == 2, "recursive and external call");

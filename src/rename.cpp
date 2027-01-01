@@ -29,6 +29,10 @@ void checkName(const Analysis& a, const Symbol& s, const std::string& name) {
     if (tokens.size() != 2 || tokens.front().kind != TokenKind::Identifier)
         throw std::runtime_error("Expected one non-reserved B-Minor identifier");
     if (name == s.name) throw std::runtime_error("Name is unchanged");
+    // The program entry point is selected by name, outside the resolver's use sites.
+    if (s.kind == SymbolKind::Function && !a.resolver().scopes().at(s.scope).parent &&
+        (s.name == "main" || name == "main"))
+        throw std::runtime_error("Rename would change the program entry point");
     for (const auto& other : a.resolver().symbols()) {
         if (other.name != name) continue;
         if (other.scope == s.scope) throw std::runtime_error("Conflict in the same scope");
