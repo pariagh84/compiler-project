@@ -12,6 +12,8 @@ struct HoverInfo {
     Location location;
     std::string type;
     std::string signature;
+    std::string scope;
+    std::string documentation;
 };
 
 std::optional<HoverInfo> hoverAt(
